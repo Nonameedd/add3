@@ -14,51 +14,74 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Set up Java 25
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '25'
-          cache: gradle
-
-      - name: Find and prepare project
+      # The project is uploaded as a ZIP. Extract it BEFORE setting up Java.
+      # Do not enable setup-java's Gradle cache here: it scans the repository
+      # before extraction and fails when the Gradle files are still inside ZIP.
+      - name: Find and unpack addon source
         shell: bash
         run: |
           set -euo pipefail
 
-          # Prefer the complete source ZIP. The current repository may contain
-          # only the top-level files, without src/ and gradle/wrapper/.
-          SOURCE_ZIP=""
-          for candidate in \
-            "closest-esp-2.0.0-fixed.zip" \
-            "closest-esp-2.0.0.zip" \
-            "closest-esp.zip"; do
-            if [[ -f "$candidate" ]]; then
-              SOURCE_ZIP="$candidate"
-              break
-            fi
-          done
+          PROJECT_DIR=""
+          EXTRACT_ROOT="$RUNNER_TEMP/closest-esp-source"
+          mkdir -p "$EXTRACT_ROOT"
 
-          if [[ -n "$SOURCE_ZIP" ]]; then
-            mkdir -p "$RUNNER_TEMP/closest-esp-source"
-            unzip -oq "$SOURCE_ZIP" -d "$RUNNER_TEMP/closest-esp-source"
-            PROJECT_DIR="$(find "$RUNNER_TEMP/closest-esp-source" -type f -name gradlew -printf '%h\n' -quit)"
-          elif [[ -f "gradle/wrapper/gradle-wrapper.jar" && -d "src/main/java" ]]; then
+          # Also support a repository where the Gradle project was uploaded
+          # directly instead of being kept inside a ZIP.
+          if [[ -f "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar" && -f "$GITHUB_WORKSPACE/build.gradle.kts" ]]; then
             PROJECT_DIR="$GITHUB_WORKSPACE"
           else
-            echo "ERROR: Complete addon project not found." >&2
-            echo "Upload closest-esp-2.0.0-fixed.zip to the repository root, then rerun this workflow." >&2
-            echo "The repository currently has gradlew/build.gradle.kts but is missing the wrapper JAR and/or src folder." >&2
-            exit 1
+            # Prefer the expected archive names, then try any ZIP in the repo
+            # (GitHub may append a suffix when duplicate names are uploaded).
+            declare -a CANDIDATES=()
+            for name in \
+              closest-esp-2.0.0-fixed2.zip \
+              closest-esp-2.0.0-fixed.zip \
+              closest-esp-2.0.0.zip \
+              closest-esp.zip; do
+              [[ -f "$GITHUB_WORKSPACE/$name" ]] && CANDIDATES+=("$GITHUB_WORKSPACE/$name")
+            done
+            for archive in "$GITHUB_WORKSPACE"/*.zip; do
+              [[ -f "$archive" ]] || continue
+              already_added=false
+              for existing in "${CANDIDATES[@]:-}"; do
+                [[ "$existing" == "$archive" ]] && already_added=true
+              done
+              [[ "$already_added" == true ]] || CANDIDATES+=("$archive")
+            done
+
+            for archive in "${CANDIDATES[@]:-}"; do
+              rm -rf "$EXTRACT_ROOT"
+              mkdir -p "$EXTRACT_ROOT"
+              echo "Trying source archive: $(basename "$archive")"
+              unzip -oq "$archive" -d "$EXTRACT_ROOT" || continue
+              wrapper_path="$(find "$EXTRACT_ROOT" -type f -name gradlew -print -quit || true)"
+              if [[ -n "$wrapper_path" ]]; then
+                candidate_dir="$(dirname "$wrapper_path")"
+                if [[ -f "$candidate_dir/gradle/wrapper/gradle-wrapper.jar" && \
+                      -f "$candidate_dir/build.gradle.kts" && \
+                      -d "$candidate_dir/src/main/java" ]]; then
+                  PROJECT_DIR="$candidate_dir"
+                  break
+                fi
+              fi
+            done
           fi
 
-          if [[ -z "$PROJECT_DIR" || ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" || ! -d "$PROJECT_DIR/src/main/java" ]]; then
-            echo "ERROR: The ZIP does not contain a complete Gradle project (gradle-wrapper.jar or src/main/java is missing)." >&2
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo "ERROR: Could not find a complete addon project." >&2
+            echo "Upload the full closest-esp ZIP to the repository root, or upload the project files directly." >&2
             exit 1
           fi
 
           echo "Using project directory: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
 
       - name: Build addon
         shell: bash
@@ -66,9 +89,11 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_DIR"
           chmod +x ./gradlew
+          java -version
           ./gradlew --no-daemon build
+
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          find build/libs -maxdepth 1 -type f -name '*.jar' -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \;
+          find build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \;
 
       - name: Upload JAR
         uses: actions/upload-artifact@v7
