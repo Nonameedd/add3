@@ -35,6 +35,7 @@ jobs:
             # (GitHub may append a suffix when duplicate names are uploaded).
             declare -a CANDIDATES=()
             for name in \
+              closest-esp-2.0.0-fixed3.zip \
               closest-esp-2.0.0-fixed2.zip \
               closest-esp-2.0.0-fixed.zip \
               closest-esp-2.0.0.zip \
